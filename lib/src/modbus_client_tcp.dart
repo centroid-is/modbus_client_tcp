@@ -12,6 +12,13 @@ class ModbusClientTcp extends ModbusClient {
   final Duration connectionTimeout;
   final Duration? delayAfterConnect;
 
+  /// Interval for TCP keep-alive probes. Set to [Duration.zero] to disable.
+  final Duration keepAliveInterval;
+
+  /// Number of unacknowledged keep-alive probes before the connection is
+  /// considered dead.
+  final int keepAliveCount;
+
   @override
   bool get isConnected => _socket != null;
 
@@ -36,6 +43,8 @@ class ModbusClientTcp extends ModbusClient {
       this.connectionTimeout = const Duration(seconds: 3),
       super.responseTimeout = const Duration(seconds: 3),
       this.delayAfterConnect,
+      this.keepAliveInterval = const Duration(seconds: 10),
+      this.keepAliveCount = 3,
       super.unitId});
 
   /// This is an easy server address discovery.
@@ -136,6 +145,7 @@ class ModbusClientTcp extends ModbusClient {
     try {
       _socket = await Socket.connect(serverAddress, serverPort,
           timeout: connectionTimeout);
+      _enableKeepAlive(_socket!);
       // listen to the received data event stream
       _socket!.listen((Uint8List data) {
         _onSocketData(data);
@@ -168,6 +178,72 @@ class ModbusClientTcp extends ModbusClient {
   void _onSocketError(dynamic error) {
     ModbusAppLogger.severe("Unexpected error from TCP socket", error);
     disconnect();
+  }
+
+  /// Enable TCP keep-alive on the socket with platform-specific options.
+  void _enableKeepAlive(Socket socket) {
+    if (keepAliveInterval == Duration.zero) return;
+
+    final intervalSeconds = keepAliveInterval.inSeconds;
+    final count = keepAliveCount;
+
+    // SO_KEEPALIVE: Linux/Android=0x0009, macOS/iOS/Windows=0x0008
+    final soKeepAlive =
+        Platform.isLinux || Platform.isAndroid ? 0x0009 : 0x0008;
+    socket.setRawOption(
+      RawSocketOption.fromBool(RawSocketOption.levelSocket, soKeepAlive, true),
+    );
+
+    if (Platform.isWindows) {
+      // Windows 10 1709+ supports TCP_KEEPIDLE(3), TCP_KEEPCNT(16),
+      // TCP_KEEPINTVL(17). Older versions only support SO_KEEPALIVE.
+      try {
+        socket.setRawOption(
+          RawSocketOption.fromInt(
+              RawSocketOption.levelTcp, 3, intervalSeconds),
+        );
+        socket.setRawOption(
+          RawSocketOption.fromInt(
+              RawSocketOption.levelTcp, 17, intervalSeconds),
+        );
+        socket.setRawOption(
+          RawSocketOption.fromInt(RawSocketOption.levelTcp, 16, count),
+        );
+      } on SocketException {
+        // Older Windows versions don't support fine-grained keepalive
+        // options. SO_KEEPALIVE is still enabled with OS defaults.
+      }
+    } else {
+      final isMac = Platform.isMacOS || Platform.isIOS;
+
+      // TCP_KEEPIDLE (Linux=4) / TCP_KEEPALIVE (macOS=0x10)
+      // Reuse the interval as the initial idle time.
+      socket.setRawOption(
+        RawSocketOption.fromInt(
+          RawSocketOption.levelTcp,
+          isMac ? 0x10 : 4,
+          intervalSeconds,
+        ),
+      );
+
+      // TCP_KEEPINTVL: Linux=5, macOS=0x101
+      socket.setRawOption(
+        RawSocketOption.fromInt(
+          RawSocketOption.levelTcp,
+          isMac ? 0x101 : 5,
+          intervalSeconds,
+        ),
+      );
+
+      // TCP_KEEPCNT: Linux=6, macOS=0x102
+      socket.setRawOption(
+        RawSocketOption.fromInt(
+          RawSocketOption.levelTcp,
+          isMac ? 0x102 : 6,
+          count,
+        ),
+      );
+    }
   }
 
   /// Handle socket being closed
